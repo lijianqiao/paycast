@@ -1,3 +1,4 @@
+pub mod catch_popup;
 pub mod hotkey;
 pub mod layered_window;
 pub mod privacy;

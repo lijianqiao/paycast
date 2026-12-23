@@ -90,6 +90,58 @@ pub fn clamp_drag_position(hwnd: HWND, desired_x: i32, win_w: i32, win_h: i32) -
     dock_position_for_window(hwnd, win_w, win_h, Some(desired_x))
 }
 
+/// 计算悬浮在常驻渔夫小窗正上方的独立鱼获浮窗坐标，并钳位在当前显示器工作区内防裁剪
+pub fn popup_position_above_anchor(
+    hwnd: HWND,
+    anchor_x: i32,
+    anchor_y: i32,
+    anchor_w: i32,
+    popup_w: i32,
+    popup_h: i32,
+) -> (i32, i32) {
+    // SAFETY: MonitorFromWindow / GetMonitorInfoW 均传入已初始化结构体。
+    let work_rect = unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            info.rcWork
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            }
+        }
+    };
+
+    compute_popup_position(work_rect, anchor_x, anchor_y, anchor_w, popup_w, popup_h)
+}
+
+/// 纯函数计算鱼获浮窗坐标，便于离线单元测试
+pub fn compute_popup_position(
+    work_rect: RECT,
+    anchor_x: i32,
+    anchor_y: i32,
+    anchor_w: i32,
+    popup_w: i32,
+    popup_h: i32,
+) -> (i32, i32) {
+    let min_x = work_rect.left + 8;
+    let max_x = (work_rect.right - popup_w - 8).max(min_x);
+    let centered_x = anchor_x + (anchor_w - popup_w) / 2;
+    let x = centered_x.clamp(min_x, max_x);
+
+    let min_y = work_rect.top + 8;
+    let desired_y = anchor_y - popup_h - 6;
+    let y = desired_y.max(min_y);
+
+    (x, y)
+}
+
 /// 纯函数计算贴边位置，便于离线单元测试
 pub fn compute_dock_position(
     monitor_rect: RECT,
@@ -153,5 +205,19 @@ mod tests {
         // 越界拖动时自动钳位到显示器内
         let (x_clamped, _) = compute_dock_position(monitor, work, 240, 180, false, Some(9999));
         assert_eq!(x_clamped, 1920 - 240);
+    }
+
+    #[test]
+    fn popup_position_stays_clamped_within_work_area() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        // 渔夫靠右边缘时，独立鱼获浮窗自动向左收敛，绝不被屏幕裁掉
+        let (x, y) = compute_popup_position(work, 1680, 852, 240, 312, 148);
+        assert_eq!(x, 1920 - 312 - 8);
+        assert_eq!(y, 852 - 148 - 6);
     }
 }

@@ -4,10 +4,11 @@
 //! - 原生 Per-Pixel Alpha 合成（Premultiplied BGRA），无黑底/灰边；
 //! - `alpha == 0` 区域由 Windows 合成器原生鼠标穿透，零轮询、零点穿延迟；
 //! - `WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE` 不占任务栏与 Alt+Tab，点击不抢工作窗口焦点；
-//! - 隐藏或全屏避让时彻底销毁渲染定时器（0 FPS）。
+//! - 驱动钓鱼状态机自适应帧率（Idle 8 FPS / Biting & Reeling 30 FPS / Caught 10 FPS / 隐藏 0 FPS）。
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
@@ -31,21 +32,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::game::renderer::{LOGICAL_HEIGHT, LOGICAL_WIDTH, OverlayRenderer};
+use crate::game::state::{FishingGame, GameEvent};
+use crate::os::catch_popup::{CatchPopup, WM_POPUP_DISMISSED};
 use crate::os::{hotkey, privacy, taskbar, tray};
 
 const TIMER_RENDER_ID: usize = 1;
 const TIMER_FULLSCREEN_ID: usize = 2;
 
-/// 挂机态 8 FPS（125ms 一帧）
-const IDLE_RENDER_INTERVAL_MS: u32 = 125;
 /// 全屏/演示模式低频检测间隔（1.5s）
 const FULLSCREEN_CHECK_INTERVAL_MS: u32 = 1500;
+/// 区分点击与拖动的水平移动阈值（物理像素）
+const DRAG_THRESHOLD_PX: i32 = 4;
 
 struct OverlayState {
     hwnd: HWND,
     taskbar_created_msg: u32,
+    game: FishingGame,
     renderer: OverlayRenderer,
     bgra_buf: Vec<u8>,
+    catch_popup: Option<CatchPopup>,
+    last_tick: Instant,
     frame: u64,
     scale: usize,
     pos_x: i32,
@@ -53,7 +59,8 @@ struct OverlayState {
     manually_hidden: bool,
     fullscreen_hidden: bool,
     capture_excluded: bool,
-    render_timer_active: bool,
+    active_timer_interval_ms: Option<u32>,
+    pointer_down: bool,
     dragging: bool,
     drag_start_cursor_x: i32,
     drag_start_win_x: i32,
@@ -66,11 +73,19 @@ impl OverlayState {
         let win_h = (LOGICAL_HEIGHT * scale) as i32;
         let (pos_x, pos_y) = taskbar::dock_position_for_window(hwnd, win_w, win_h, None);
 
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(2026);
+
         Self {
             hwnd,
             taskbar_created_msg,
+            game: FishingGame::new(seed),
             renderer: OverlayRenderer::new(),
             bgra_buf: Vec::with_capacity(win_w as usize * win_h as usize * 4),
+            catch_popup: None,
+            last_tick: Instant::now(),
             frame: 0,
             scale,
             pos_x,
@@ -78,7 +93,8 @@ impl OverlayState {
             manually_hidden: false,
             fullscreen_hidden: false,
             capture_excluded: false,
-            render_timer_active: false,
+            active_timer_interval_ms: None,
+            pointer_down: false,
             dragging: false,
             drag_start_cursor_x: 0,
             drag_start_win_x: 0,
@@ -96,27 +112,78 @@ impl OverlayState {
         !self.manually_hidden && !self.fullscreen_hidden
     }
 
+    fn sync_render_timer(&mut self) {
+        let desired = self
+            .is_effectively_visible()
+            .then(|| self.game.recommended_frame_interval_ms());
+
+        if desired == self.active_timer_interval_ms {
+            return;
+        }
+
+        // SAFETY: self.hwnd 为当前线程拥有的有效分层窗口句柄。
+        unsafe {
+            if let Some(interval_ms) = desired {
+                let _ = SetTimer(self.hwnd, TIMER_RENDER_ID, interval_ms, None);
+            } else if self.active_timer_interval_ms.is_some() {
+                let _ = KillTimer(self.hwnd, TIMER_RENDER_ID);
+            }
+        }
+        self.active_timer_interval_ms = desired;
+    }
+
     fn sync_visibility_and_timer(&mut self) {
         let visible = self.is_effectively_visible();
         // SAFETY: self.hwnd 为当前线程拥有的有效分层窗口句柄。
         unsafe {
             if visible {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                if !self.render_timer_active {
-                    let _ = SetTimer(self.hwnd, TIMER_RENDER_ID, IDLE_RENDER_INTERVAL_MS, None);
-                    self.render_timer_active = true;
-                }
             } else {
-                if self.render_timer_active {
-                    let _ = KillTimer(self.hwnd, TIMER_RENDER_ID);
-                    self.render_timer_active = false;
-                }
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
         }
+
+        if !visible {
+            // 老板键隐身或全屏避让时立刻销毁鱼获浮窗，并松开拉扯态
+            self.catch_popup = None;
+            self.game.on_pointer_up();
+        } else {
+            self.last_tick = Instant::now();
+        }
+
+        self.sync_render_timer();
         if visible {
             self.render_and_present();
         }
+    }
+
+    fn handle_game_event(&mut self, event: GameEvent) {
+        match event {
+            GameEvent::None => {}
+            GameEvent::ShowCatchPopup(item) => {
+                tracing::info!(
+                    "收杆成功（累计第 {} 条）！钓起【{}】{} ({}g)",
+                    self.game.total_catches(),
+                    item.rarity.label_zh(),
+                    item.name,
+                    item.weight_g
+                );
+                let (win_w, _) = self.window_size();
+                self.catch_popup = CatchPopup::show(
+                    self.hwnd,
+                    self.pos_x,
+                    self.pos_y,
+                    win_w,
+                    self.scale,
+                    self.capture_excluded,
+                    &item,
+                );
+            }
+            GameEvent::CloseCatchPopup => {
+                self.catch_popup = None;
+            }
+        }
+        self.sync_render_timer();
     }
 
     fn redock(&mut self, keep_preferred_x: bool) {
@@ -161,6 +228,9 @@ impl OverlayState {
         let target = !self.capture_excluded;
         if privacy::set_capture_excluded(self.hwnd, target) {
             self.capture_excluded = target;
+            if let Some(popup) = &self.catch_popup {
+                popup.set_capture_excluded(target);
+            }
         }
     }
 
@@ -184,7 +254,7 @@ impl OverlayState {
     fn render_and_present(&mut self) {
         let (win_w, win_h) = self.window_size();
         self.renderer
-            .render_frame(self.frame, self.scale, &mut self.bgra_buf);
+            .render_game(&self.game, self.frame, self.scale, &mut self.bgra_buf);
 
         // SAFETY: 所有 GDI 对象均在函数内成对创建与释放，指针拷贝长度严格匹配 DIBSection 字节数。
         unsafe {
@@ -269,6 +339,16 @@ impl OverlayState {
                 match wparam.0 {
                     TIMER_RENDER_ID => {
                         if self.is_effectively_visible() {
+                            let now = Instant::now();
+                            let dt_ms = now
+                                .saturating_duration_since(self.last_tick)
+                                .as_millis()
+                                .clamp(1, 250) as u32;
+                            self.last_tick = now;
+
+                            let event = self.game.tick(dt_ms);
+                            self.handle_game_event(event);
+
                             self.frame = self.frame.wrapping_add(1);
                             self.render_and_present();
                         }
@@ -283,10 +363,21 @@ impl OverlayState {
             WM_HOTKEY => {
                 match wparam.0 as i32 {
                     hotkey::HOTKEY_BOSS_HIDE => self.toggle_boss_hide(),
-                    hotkey::HOTKEY_QUICK_REEL => {
-                        tracing::info!("收到快捷收杆热键 Ctrl+Alt+F（M2 将接入钓鱼状态机）");
+                    hotkey::HOTKEY_QUICK_REEL if self.is_effectively_visible() => {
+                        let event = self.game.on_quick_reel();
+                        self.handle_game_event(event);
+                        self.render_and_present();
                     }
                     _ => {}
+                }
+                Some(LRESULT(0))
+            }
+            WM_POPUP_DISMISSED => {
+                self.catch_popup = None;
+                self.game.on_popup_dismissed();
+                self.sync_render_timer();
+                if self.is_effectively_visible() {
+                    self.render_and_present();
                 }
                 Some(LRESULT(0))
             }
@@ -296,53 +387,83 @@ impl OverlayState {
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN => {
-                let mut pt = POINT::default();
-                // SAFETY: 读取当前光标屏幕坐标并捕获鼠标，用于沿任务栏水平拖动。
+                // SAFETY: 捕获鼠标确保移出像素区域后仍能收到松开事件。
                 unsafe {
-                    let _ = GetCursorPos(&mut pt);
                     let _ = SetCapture(self.hwnd);
                 }
-                self.dragging = true;
-                self.drag_start_cursor_x = pt.x;
-                self.drag_start_win_x = self.pos_x;
+                self.pointer_down = true;
+
+                if self.game.captures_left_click() {
+                    let event = self.game.on_pointer_down();
+                    self.handle_game_event(event);
+                    self.render_and_present();
+                } else {
+                    let mut pt = POINT::default();
+                    // SAFETY: 记录按下时的屏幕坐标以区分短按点击与水平拖动。
+                    unsafe {
+                        let _ = GetCursorPos(&mut pt);
+                    }
+                    self.dragging = false;
+                    self.drag_start_cursor_x = pt.x;
+                    self.drag_start_win_x = self.pos_x;
+                }
                 Some(LRESULT(0))
             }
             WM_MOUSEMOVE => {
-                if self.dragging {
+                if self.pointer_down && !self.game.captures_left_click() {
                     let mut pt = POINT::default();
                     // SAFETY: 获取拖动过程中的光标屏幕坐标。
                     unsafe {
                         let _ = GetCursorPos(&mut pt);
                     }
-                    let (win_w, win_h) = self.window_size();
-                    let desired_x = self.drag_start_win_x + (pt.x - self.drag_start_cursor_x);
-                    let (clamped_x, clamped_y) =
-                        taskbar::clamp_drag_position(self.hwnd, desired_x, win_w, win_h);
-                    if clamped_x != self.pos_x || clamped_y != self.pos_y {
-                        self.pos_x = clamped_x;
-                        self.pos_y = clamped_y;
-                        // SAFETY: 仅平移窗口位置，保持置顶且不抢焦点。
-                        unsafe {
-                            let _ = SetWindowPos(
-                                self.hwnd,
-                                HWND_TOPMOST,
-                                self.pos_x,
-                                self.pos_y,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOACTIVATE,
-                            );
+                    let dx = pt.x - self.drag_start_cursor_x;
+                    if !self.dragging && dx.abs() >= DRAG_THRESHOLD_PX {
+                        self.dragging = true;
+                        // 拖动窗口时关闭旧浮窗避免视觉错位
+                        self.catch_popup = None;
+                    }
+                    if self.dragging {
+                        let (win_w, win_h) = self.window_size();
+                        let desired_x = self.drag_start_win_x + dx;
+                        let (clamped_x, clamped_y) =
+                            taskbar::clamp_drag_position(self.hwnd, desired_x, win_w, win_h);
+                        if clamped_x != self.pos_x || clamped_y != self.pos_y {
+                            self.pos_x = clamped_x;
+                            self.pos_y = clamped_y;
+                            // SAFETY: 仅平移窗口位置，保持置顶且不抢焦点。
+                            unsafe {
+                                let _ = SetWindowPos(
+                                    self.hwnd,
+                                    HWND_TOPMOST,
+                                    self.pos_x,
+                                    self.pos_y,
+                                    0,
+                                    0,
+                                    SWP_NOSIZE | SWP_NOACTIVATE,
+                                );
+                            }
                         }
                     }
                 }
                 Some(LRESULT(0))
             }
             WM_LBUTTONUP | WM_CAPTURECHANGED => {
-                if self.dragging {
+                if self.pointer_down {
+                    let was_dragging = self.dragging;
+                    self.pointer_down = false;
                     self.dragging = false;
                     // SAFETY: 释放鼠标捕获。
                     unsafe {
                         let _ = ReleaseCapture();
+                    }
+                    self.game.on_pointer_up();
+
+                    // 非拖动短按：若正在展示鱼获则提前收起并重新等鱼
+                    if msg == WM_LBUTTONUP && !was_dragging && self.catch_popup.is_some() {
+                        self.catch_popup = None;
+                        self.game.on_popup_dismissed();
+                        self.sync_render_timer();
+                        self.render_and_present();
                     }
                 }
                 Some(LRESULT(0))
@@ -388,11 +509,12 @@ impl OverlayState {
                 Some(LRESULT(0))
             }
             WM_DESTROY => {
+                self.catch_popup = None;
                 // SAFETY: 清理定时器、全局快捷键与托盘图标，并退出消息循环。
                 unsafe {
-                    if self.render_timer_active {
+                    if self.active_timer_interval_ms.is_some() {
                         let _ = KillTimer(self.hwnd, TIMER_RENDER_ID);
-                        self.render_timer_active = false;
+                        self.active_timer_interval_ms = None;
                     }
                     let _ = KillTimer(self.hwnd, TIMER_FULLSCREEN_ID);
                     hotkey::unregister_global_hotkeys(self.hwnd);
