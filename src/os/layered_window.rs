@@ -33,6 +33,7 @@ use windows::core::w;
 
 use crate::game::renderer::{LOGICAL_HEIGHT, LOGICAL_WIDTH, OverlayRenderer};
 use crate::game::state::{FishingGame, GameEvent};
+use crate::llm::pool::BackendHandle;
 use crate::os::catch_popup::{CatchPopup, WM_POPUP_DISMISSED};
 use crate::os::{hotkey, privacy, taskbar, tray};
 
@@ -47,6 +48,7 @@ const DRAG_THRESHOLD_PX: i32 = 4;
 struct OverlayState {
     hwnd: HWND,
     taskbar_created_msg: u32,
+    backend: BackendHandle,
     game: FishingGame,
     renderer: OverlayRenderer,
     bgra_buf: Vec<u8>,
@@ -67,7 +69,7 @@ struct OverlayState {
 }
 
 impl OverlayState {
-    fn new(hwnd: HWND, taskbar_created_msg: u32) -> Self {
+    fn new(hwnd: HWND, taskbar_created_msg: u32, backend: BackendHandle) -> Self {
         let scale = taskbar::integer_scale_for_window(hwnd);
         let win_w = (LOGICAL_WIDTH * scale) as i32;
         let win_h = (LOGICAL_HEIGHT * scale) as i32;
@@ -81,6 +83,7 @@ impl OverlayState {
         Self {
             hwnd,
             taskbar_created_msg,
+            backend,
             game: FishingGame::new(seed),
             renderer: OverlayRenderer::new(),
             bgra_buf: Vec::with_capacity(win_w as usize * win_h as usize * 4),
@@ -168,6 +171,7 @@ impl OverlayState {
                     item.name,
                     item.weight_g
                 );
+                self.backend.record_catch((*item).clone(), "general");
                 let (win_w, _) = self.window_size();
                 self.catch_popup = CatchPopup::show(
                     self.hwnd,
@@ -346,7 +350,10 @@ impl OverlayState {
                                 .clamp(1, 250) as u32;
                             self.last_tick = now;
 
-                            let event = self.game.tick(dt_ms);
+                            let backend = &self.backend;
+                            let event = self.game.tick_with_provider(dt_ms, |seed| {
+                                backend.pop_catch_for_context("general", seed)
+                            });
                             self.handle_game_event(event);
 
                             self.frame = self.frame.wrapping_add(1);
@@ -558,7 +565,7 @@ unsafe extern "system" fn wnd_proc(
 }
 
 /// 启动常驻透明分层小窗与 Win32 主消息循环
-pub fn run_overlay_loop() -> Result<()> {
+pub fn run_overlay_loop(backend: BackendHandle) -> Result<()> {
     let class_name = w!("PayCastFishingOverlayClass");
 
     // SAFETY: 按 Win32 规范注册窗口类、创建分层置顶窗、绑定状态并运行主消息循环，
@@ -598,7 +605,7 @@ pub fn run_overlay_loop() -> Result<()> {
         )
         .context("创建常驻分层透明窗口失败")?;
 
-        let state = Box::new(OverlayState::new(hwnd, taskbar_created_msg));
+        let state = Box::new(OverlayState::new(hwnd, taskbar_created_msg, backend));
         let state_ptr = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
 

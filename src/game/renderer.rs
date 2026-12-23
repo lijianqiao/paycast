@@ -3,6 +3,8 @@
 //! - `OverlayRenderer`: 渲染常驻透明小窗（小渔夫、鱼竿、浮漂、咬钩感叹号、3 秒张力条）。
 //! - `CatchCardRenderer`: 渲染独立 `CatchPopup` 浮窗的像素风卡片底图与 16×16 鱼获图标。
 
+use serde::{Deserialize, Serialize};
+
 use crate::game::sprites::{CatchItem, draw_sprite_16x16};
 use crate::game::state::{FishingGame, FishingPhase};
 
@@ -17,7 +19,7 @@ pub const POPUP_LOGICAL_WIDTH: usize = 156;
 pub const POPUP_LOGICAL_HEIGHT: usize = 74;
 
 /// RGBA8 颜色（非预乘）
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rgba {
     pub r: u8,
     pub g: u8,

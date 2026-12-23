@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod game;
+mod llm;
 #[cfg(windows)]
 mod os;
+mod storage;
 
 use anyhow::Result;
 use tracing_subscriber::EnvFilter;
@@ -33,8 +35,12 @@ fn main() -> Result<()> {
         }
     };
 
-    tracing::info!("带薪甩竿（PayCast）M1 桌面底座启动");
-    os::layered_window::run_overlay_loop()
+    // 3. 启动单线程 Tokio 后台运行时（SQLite WAL 持久化 + LLM 预生成缓冲池）
+    let db_path = storage::db::default_db_path();
+    let backend = llm::pool::spawn_backend_runtime(db_path)?;
+
+    tracing::info!("带薪甩竿（PayCast）启动完成");
+    os::layered_window::run_overlay_loop(backend)
 }
 
 #[cfg(not(windows))]

@@ -2,7 +2,9 @@
 //!
 //! 闭环：`Idle（等鱼） -> Biting（咬钩） -> Reeling（3 秒张力条拉扯） -> Caught（弹出鱼获） / Escaped（脱钩） -> Idle`。
 
-use crate::game::sprites::{CatchItem, mock_catch};
+use crate::game::sprites::CatchItem;
+#[cfg(test)]
+use crate::game::sprites::mock_catch;
 
 /// 挂机态 8 FPS
 pub const IDLE_FRAME_MS: u32 = 125;
@@ -188,8 +190,17 @@ impl FishingGame {
         }
     }
 
-    /// 推进状态机时间 `dt_ms` 毫秒
+    /// 推进状态机时间 `dt_ms` 毫秒（使用内置 Mock 鱼获，适合离线单测）
+    #[cfg(test)]
     pub fn tick(&mut self, dt_ms: u32) -> GameEvent {
+        self.tick_with_provider(dt_ms, mock_catch)
+    }
+
+    /// 推进状态机时间 `dt_ms` 毫秒；收杆瞬间调用 `catch_provider` 实现 0ms 弹出预生成鱼获
+    pub fn tick_with_provider<F>(&mut self, dt_ms: u32, mut catch_provider: F) -> GameEvent
+    where
+        F: FnMut(u64) -> CatchItem,
+    {
         match &mut self.phase {
             FishingPhase::Idle {
                 elapsed_ms,
@@ -257,7 +268,7 @@ impl FishingGame {
                 if *progress >= 1.0 {
                     self.total_catches = self.total_catches.saturating_add(1);
                     let seed = self.next_rand();
-                    let item = Box::new(mock_catch(seed));
+                    let item = Box::new(catch_provider(seed));
                     self.phase = FishingPhase::Caught {
                         elapsed_ms: 0,
                         display_ms: CAUGHT_DISPLAY_MS,
