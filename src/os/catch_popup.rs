@@ -190,7 +190,23 @@ fn present_catch_card(hwnd: HWND, pos_x: i32, pos_y: i32, scale: usize, item: &C
 
                 let s = scale as i32;
                 let title_font = CreateFontW(
-                    -(8 * s),
+                    -(9 * s),
+                    0,
+                    0,
+                    0,
+                    FONT_WEIGHT_BOLD,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET_VAL,
+                    0,
+                    0,
+                    CLEARTYPE_QUALITY_VAL,
+                    0,
+                    w!("Microsoft YaHei UI"),
+                );
+                let badge_font = CreateFontW(
+                    -(6 * s),
                     0,
                     0,
                     0,
@@ -222,14 +238,14 @@ fn present_catch_card(hwnd: HWND, pos_x: i32, pos_y: i32, scale: usize, item: &C
                     w!("Microsoft YaHei UI"),
                 );
 
-                // 1. 顶部标题：鱼获名称
+                // 1. 顶部主标题：鱼获名称
                 let old_font = SelectObject(mem_dc, title_font);
-                let _ = SetTextColor(mem_dc, COLORREF(0x00F4F4F4));
+                let _ = SetTextColor(mem_dc, COLORREF(0x00F8FAFC));
                 let mut title_rect = RECT {
-                    left: 52 * s,
-                    top: 6 * s,
-                    right: (POPUP_LOGICAL_WIDTH as i32 - 6) * s,
-                    bottom: 20 * s,
+                    left: 64 * s,
+                    top: 8 * s,
+                    right: (POPUP_LOGICAL_WIDTH as i32 - 8) * s,
+                    bottom: 23 * s,
                 };
                 let mut title_u16: Vec<u16> = item.name.encode_utf16().collect();
                 let _ = DrawTextW(
@@ -239,31 +255,48 @@ fn present_catch_card(hwnd: HWND, pos_x: i32, pos_y: i32, scale: usize, item: &C
                     DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
 
-                // 2. 稀有度与克重副标题
-                let _ = SelectObject(mem_dc, body_font);
+                // 2. 稀有度胶囊标签（居中对齐在底图 64..90, 26..37 胶囊内）
+                let _ = SelectObject(mem_dc, badge_font);
                 let _ = SetTextColor(mem_dc, COLORREF(item.rarity.accent_colorref()));
-                let meta = format!("【{}】  {} g", item.rarity.label_zh(), item.weight_g);
-                let mut meta_rect = RECT {
-                    left: 52 * s,
-                    top: 25 * s,
-                    right: (POPUP_LOGICAL_WIDTH as i32 - 6) * s,
+                let mut badge_rect = RECT {
+                    left: 67 * s,
+                    top: 27 * s,
+                    right: 89 * s,
                     bottom: 36 * s,
                 };
-                let mut meta_u16: Vec<u16> = meta.encode_utf16().collect();
+                let mut badge_u16: Vec<u16> = item.rarity.label_zh().encode_utf16().collect();
                 let _ = DrawTextW(
                     mem_dc,
-                    &mut meta_u16,
-                    &mut meta_rect,
+                    &mut badge_u16,
+                    &mut badge_rect,
                     DT_LEFT | DT_SINGLELINE | DT_NOPREFIX,
                 );
 
-                // 3. 职场荒诞图鉴文案（自动换行）
-                let _ = SetTextColor(mem_dc, COLORREF(0x00D2D8E4));
+                // 3. 克重信息（胶囊右侧）
+                let _ = SelectObject(mem_dc, body_font);
+                let _ = SetTextColor(mem_dc, COLORREF(0x00A8B3C8));
+                let weight_str = format!("{} g", item.weight_g);
+                let mut weight_rect = RECT {
+                    left: 95 * s,
+                    top: 27 * s,
+                    right: (POPUP_LOGICAL_WIDTH as i32 - 8) * s,
+                    bottom: 36 * s,
+                };
+                let mut weight_u16: Vec<u16> = weight_str.encode_utf16().collect();
+                let _ = DrawTextW(
+                    mem_dc,
+                    &mut weight_u16,
+                    &mut weight_rect,
+                    DT_LEFT | DT_SINGLELINE | DT_NOPREFIX,
+                );
+
+                // 4. 职场荒诞图鉴文案（宽松留白、自动换行）
+                let _ = SetTextColor(mem_dc, COLORREF(0x00CBD5E1));
                 let mut desc_rect = RECT {
-                    left: 52 * s,
-                    top: 38 * s,
-                    right: (POPUP_LOGICAL_WIDTH as i32 - 7) * s,
-                    bottom: (POPUP_LOGICAL_HEIGHT as i32 - 5) * s,
+                    left: 64 * s,
+                    top: 42 * s,
+                    right: (POPUP_LOGICAL_WIDTH as i32 - 9) * s,
+                    bottom: (POPUP_LOGICAL_HEIGHT as i32 - 6) * s,
                 };
                 let mut desc_u16: Vec<u16> = item.flavor_text.encode_utf16().collect();
                 let _ = DrawTextW(
@@ -275,17 +308,17 @@ fn present_catch_card(hwnd: HWND, pos_x: i32, pos_y: i32, scale: usize, item: &C
 
                 let _ = SelectObject(mem_dc, old_font);
                 let _ = DeleteObject(title_font);
+                let _ = DeleteObject(badge_font);
                 let _ = DeleteObject(body_font);
 
-                // GDI DrawTextW 会把绘制像素的 Alpha 置为 0，这里将卡片内部不透明区域的 Alpha 恢复为 255，
-                // 同时保留外框 1 逻辑像素圆角透明。
+                // 将文字渲染覆盖区域内的像素 Alpha 恢复为 255，保留外围 4px 透明圆角
                 let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, bgra_buf.len());
-                let pad = 2 * scale;
+                let pad = 4 * scale;
                 let w_usize = win_w as usize;
                 let h_usize = win_h as usize;
                 for y in pad..h_usize.saturating_sub(pad) {
                     let row = y * w_usize * 4;
-                    for x in (50 * scale)..w_usize.saturating_sub(pad) {
+                    for x in (60 * scale)..w_usize.saturating_sub(pad) {
                         pixels[row + x * 4 + 3] = 255;
                     }
                 }

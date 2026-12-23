@@ -8,8 +8,11 @@
 use std::rc::Rc;
 
 use anyhow::{Context, Result};
-use slint::{Color, ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{
+    Color, ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel,
+};
 
+use crate::game::renderer::Rgba;
 use crate::game::sprites::Rarity;
 use crate::llm::client::LlmClient;
 use crate::llm::prompt::GenerationMode;
@@ -17,22 +20,47 @@ use crate::storage::db::{AppSettings, CatchRecord, LlmConfig, PayCastDb, default
 
 slint::include_modules!();
 
+/// 从 SQLite 保存的 `palette_json` 与 `matrix_text` 重建锐利的 16×16 `slint::Image`
+fn build_sprite_image(palette_json: &str, matrix_text: &str) -> Image {
+    let palette: Vec<Rgba> = serde_json::from_str(palette_json).unwrap_or_default();
+    let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(16, 16);
+    let pixels = buffer.make_mut_slice();
+
+    for (y, row) in matrix_text.lines().take(16).enumerate() {
+        for (x, ch) in row.chars().take(16).enumerate() {
+            if let Some(idx) = ch.to_digit(16)
+                && idx > 0
+                && let Some(&c) = palette.get(idx as usize)
+            {
+                pixels[y * 16 + x] = Rgba8Pixel::new(c.r, c.g, c.b, c.a);
+            }
+        }
+    }
+
+    Image::from_rgba8(buffer)
+}
+
 fn record_to_row(r: &CatchRecord) -> CatchRow {
     let rarity = Rarity::from_str_lossy(&r.rarity);
     let c = rarity.accent_rgba();
     let ai_note = r.ai_extra_note.clone().unwrap_or_default();
     let has_ai_note = !ai_note.trim().is_empty();
 
+    // 柔和的低饱和胶囊底色（与深蓝灰玻璃卡片融为一体）
+    let bg = Rgba::lerp(Rgba::new(26, 32, 50, 255), c, 0.16);
+
     CatchRow {
         id: r.id as i32,
         name: SharedString::from(&r.name),
         rarity_label: SharedString::from(rarity.label_zh()),
         rarity_color: Color::from_rgb_u8(c.r, c.g, c.b),
+        rarity_bg: Color::from_rgb_u8(bg.r, bg.g, bg.b),
         weight_text: SharedString::from(format!("{} g", r.weight_g)),
         flavor_text: SharedString::from(&r.flavor_text),
         context_tag: SharedString::from(&r.context_tag),
         ai_note: SharedString::from(ai_note),
         has_ai_note,
+        sprite: build_sprite_image(&r.palette_json, &r.matrix_text),
     }
 }
 
@@ -52,15 +80,26 @@ fn reload_catches_and_stats(win: &EncyclopediaWindow, rarity: &str, keyword: &st
         win.set_stat_total_catches(SharedString::from(format!("{} 条", summary.total_catches)));
         win.set_stat_today_catches(SharedString::from(format!("{} 条", summary.today_catches)));
         win.set_stat_total_weight(SharedString::from(format!("{} g", summary.total_weight_g)));
-        let heaviest = if summary.heaviest_weight_g > 0 {
-            format!(
-                "{} ({} g)",
-                summary.heaviest_name, summary.heaviest_weight_g
-            )
+        win.set_stat_heaviest_name(SharedString::from(&summary.heaviest_name));
+        if summary.heaviest_weight_g > 0 {
+            win.set_stat_heaviest_weight(SharedString::from(format!(
+                "{} g",
+                summary.heaviest_weight_g
+            )));
+            // 为鱼王奖杯卡匹配其像素图
+            if let Ok(all) = db.list_catches("all", "")
+                && let Some(king) = all.iter().max_by_key(|r| r.weight_g)
+            {
+                win.set_stat_heaviest_sprite(build_sprite_image(
+                    &king.palette_json,
+                    &king.matrix_text,
+                ));
+                win.set_stat_has_heaviest(true);
+            }
         } else {
-            "暂无记录".to_string()
-        };
-        win.set_stat_heaviest(SharedString::from(heaviest));
+            win.set_stat_heaviest_weight(SharedString::new());
+            win.set_stat_has_heaviest(false);
+        }
         let mins = summary.total_slacking_seconds / 60;
         let secs = summary.total_slacking_seconds % 60;
         win.set_stat_slacking_time(SharedString::from(format!("{mins} 分 {secs} 秒")));
@@ -160,10 +199,10 @@ pub fn run_encyclopedia_window() -> Result<()> {
                 Ok(()) => {
                     w.set_cfg_api_key(SharedString::new());
                     w.set_cfg_has_saved_key(!final_key.is_empty());
-                    w.set_status_tip(SharedString::from("设置已加密保存（重启或下次补货生效）"));
+                    w.set_status_tip(SharedString::from("已保存并加密"));
                 }
                 Err(err) => {
-                    w.set_status_tip(SharedString::from(format!("保存设置失败: {err}")));
+                    w.set_status_tip(SharedString::from(format!("保存失败: {err}")));
                 }
             }
         });
@@ -176,7 +215,7 @@ pub fn run_encyclopedia_window() -> Result<()> {
             let Some(w) = weak.upgrade() else {
                 return;
             };
-            w.set_status_tip(SharedString::from("正在邀请 AI 鉴定师与大厨点评..."));
+            w.set_status_tip(SharedString::from("正在邀请 AI 鉴定师点评..."));
 
             let weak_cb = w.as_weak();
             std::thread::spawn(move || {
@@ -188,14 +227,11 @@ pub fn run_encyclopedia_window() -> Result<()> {
                                 let r = win_ref.get_rarity_filter();
                                 let k = win_ref.get_search_keyword();
                                 reload_catches_and_stats(&win_ref, r.as_str(), k.as_str());
-                                win_ref.set_status_tip(SharedString::from(
-                                    "AI 鉴定完成并已缓存至本地图鉴",
-                                ));
+                                win_ref.set_status_tip(SharedString::from("鉴定完成并已缓存"));
                             }
                             Err(err) => {
-                                win_ref.set_status_tip(SharedString::from(format!(
-                                    "AI 鉴定失败: {err}"
-                                )));
+                                win_ref
+                                    .set_status_tip(SharedString::from(format!("鉴定失败: {err}")));
                             }
                         }
                     }

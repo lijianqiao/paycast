@@ -41,6 +41,8 @@ pub struct CatchRecord {
     pub rarity: String,
     pub weight_g: u32,
     pub flavor_text: String,
+    pub palette_json: String,
+    pub matrix_text: String,
     pub context_tag: String,
     pub ai_extra_note: Option<String>,
 }
@@ -450,7 +452,7 @@ impl PayCastDb {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, name, rarity, weight_g, flavor_text, context_tag, ai_extra_note
+                "SELECT id, name, rarity, weight_g, flavor_text, palette_json, matrix_text, context_tag, ai_extra_note
                  FROM catches
                  WHERE (?1 = '' OR ?1 = 'all' OR rarity = ?1)
                    AND (?2 = '%%' OR name LIKE ?2 OR flavor_text LIKE ?2)
@@ -467,8 +469,10 @@ impl PayCastDb {
                     rarity: row.get(2)?,
                     weight_g: row.get::<_, i64>(3)?.max(0) as u32,
                     flavor_text: row.get(4)?,
-                    context_tag: row.get(5)?,
-                    ai_extra_note: row.get(6)?,
+                    palette_json: row.get(5)?,
+                    matrix_text: row.get(6)?,
+                    context_tag: row.get(7)?,
+                    ai_extra_note: row.get(8)?,
                 })
             })
             .context("解析图鉴行失败")?;
