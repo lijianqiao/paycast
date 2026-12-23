@@ -4,10 +4,12 @@
 //! - 原生 Per-Pixel Alpha 合成（Premultiplied BGRA），无黑底/灰边；
 //! - `alpha == 0` 区域由 Windows 合成器原生鼠标穿透，零轮询、零点穿延迟；
 //! - `WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE` 不占任务栏与 Alt+Tab，点击不抢工作窗口焦点；
-//! - 驱动钓鱼状态机自适应帧率（Idle 8 FPS / Biting & Reeling 30 FPS / Caught 10 FPS / 隐藏 0 FPS）。
+//! - 驱动钓鱼状态机自适应帧率（Idle 8 FPS / Biting & Reeling 30 FPS / Caught 10 FPS / 隐藏 0 FPS）；
+//! - 接入无痕 8-bit 合成音效、本地脱敏职场彩蛋与按需 Slint 图鉴子进程。
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -31,11 +33,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
+use crate::game::audio::SoundEffect;
 use crate::game::renderer::{LOGICAL_HEIGHT, LOGICAL_WIDTH, OverlayRenderer};
-use crate::game::state::{FishingGame, GameEvent};
+use crate::game::state::{FishingGame, FishingPhase, GameEvent};
 use crate::llm::pool::BackendHandle;
 use crate::os::catch_popup::{CatchPopup, WM_POPUP_DISMISSED};
-use crate::os::{hotkey, privacy, taskbar, tray};
+use crate::os::{context, hotkey, privacy, sound, taskbar, tray};
 
 const TIMER_RENDER_ID: usize = 1;
 const TIMER_FULLSCREEN_ID: usize = 2;
@@ -44,6 +47,19 @@ const TIMER_FULLSCREEN_ID: usize = 2;
 const FULLSCREEN_CHECK_INTERVAL_MS: u32 = 1500;
 /// 区分点击与拖动的水平移动阈值（物理像素）
 const DRAG_THRESHOLD_PX: i32 = 4;
+
+fn spawn_encyclopedia_window() {
+    match std::env::current_exe() {
+        Ok(exe) => {
+            if let Err(err) = Command::new(exe).arg("--encyclopedia").spawn() {
+                tracing::warn!("启动图鉴与设置子进程失败: {err}");
+            }
+        }
+        Err(err) => {
+            tracing::warn!("获取当前可执行文件路径失败: {err}");
+        }
+    }
+}
 
 struct OverlayState {
     hwnd: HWND,
@@ -61,15 +77,24 @@ struct OverlayState {
     manually_hidden: bool,
     fullscreen_hidden: bool,
     capture_excluded: bool,
+    muted: bool,
+    context_easter_egg: bool,
     active_timer_interval_ms: Option<u32>,
     pointer_down: bool,
     dragging: bool,
     drag_start_cursor_x: i32,
     drag_start_win_x: i32,
+    last_click_local_x: i32,
 }
 
 impl OverlayState {
-    fn new(hwnd: HWND, taskbar_created_msg: u32, backend: BackendHandle) -> Self {
+    fn new(
+        hwnd: HWND,
+        taskbar_created_msg: u32,
+        backend: BackendHandle,
+        muted: bool,
+        context_easter_egg: bool,
+    ) -> Self {
         let scale = taskbar::integer_scale_for_window(hwnd);
         let win_w = (LOGICAL_WIDTH * scale) as i32;
         let win_h = (LOGICAL_HEIGHT * scale) as i32;
@@ -96,11 +121,14 @@ impl OverlayState {
             manually_hidden: false,
             fullscreen_hidden: false,
             capture_excluded: false,
+            muted,
+            context_easter_egg,
             active_timer_interval_ms: None,
             pointer_down: false,
             dragging: false,
             drag_start_cursor_x: 0,
             drag_start_win_x: 0,
+            last_click_local_x: 0,
         }
     }
 
@@ -147,7 +175,8 @@ impl OverlayState {
         }
 
         if !visible {
-            // 老板键隐身或全屏避让时立刻销毁鱼获浮窗，并松开拉扯态
+            // 老板键隐身或全屏避让时立刻静音、销毁鱼获浮窗并松开拉扯态
+            sound::stop_all();
             self.catch_popup = None;
             self.game.on_pointer_up();
         } else {
@@ -160,18 +189,20 @@ impl OverlayState {
         }
     }
 
-    fn handle_game_event(&mut self, event: GameEvent) {
+    fn handle_game_event(&mut self, event: GameEvent, context_tag: &str) {
         match event {
             GameEvent::None => {}
             GameEvent::ShowCatchPopup(item) => {
+                sound::play_effect(SoundEffect::Catch, self.muted);
                 tracing::info!(
-                    "收杆成功（累计第 {} 条）！钓起【{}】{} ({}g)",
+                    "收杆成功（累计第 {} 条，场景: {}）！钓起【{}】{} ({}g)",
                     self.game.total_catches(),
+                    context_tag,
                     item.rarity.label_zh(),
                     item.name,
                     item.weight_g
                 );
-                self.backend.record_catch((*item).clone(), "general");
+                self.backend.record_catch((*item).clone(), context_tag);
                 let (win_w, _) = self.window_size();
                 self.catch_popup = CatchPopup::show(
                     self.hwnd,
@@ -220,7 +251,7 @@ impl OverlayState {
         tracing::info!(
             "老板键切换小窗状态: {}",
             if self.manually_hidden {
-                "已隐身 (0 FPS)"
+                "已隐身静音 (0 FPS)"
             } else {
                 "已恢复显示"
             }
@@ -236,6 +267,26 @@ impl OverlayState {
                 popup.set_capture_excluded(target);
             }
         }
+    }
+
+    fn toggle_mute(&mut self) {
+        self.muted = !self.muted;
+        if self.muted {
+            sound::stop_all();
+        }
+        tracing::info!("8-bit 音效静音状态已切换为: {}", self.muted);
+    }
+
+    fn toggle_easter_egg(&mut self) {
+        self.context_easter_egg = !self.context_easter_egg;
+        tracing::info!(
+            "本地脱敏职场彩蛋已切换为: {}",
+            if self.context_easter_egg {
+                "开启"
+            } else {
+                "关闭"
+            }
+        );
     }
 
     fn check_fullscreen_auto_hide(&mut self) {
@@ -269,7 +320,6 @@ impl OverlayState {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                     biWidth: win_w,
-                    // 负高度表示 top-down DIB，与渲染器行序一致
                     biHeight: -win_h,
                     biPlanes: 1,
                     biBitCount: 32,
@@ -350,11 +400,29 @@ impl OverlayState {
                                 .clamp(1, 250) as u32;
                             self.last_tick = now;
 
+                            let was_biting =
+                                matches!(self.game.phase(), FishingPhase::Biting { .. });
+                            let was_escaped =
+                                matches!(self.game.phase(), FishingPhase::Escaped { .. });
+
+                            let tag = context::detect_context_tag(self.context_easter_egg);
                             let backend = &self.backend;
                             let event = self.game.tick_with_provider(dt_ms, |seed| {
-                                backend.pop_catch_for_context("general", seed)
+                                backend.pop_catch_for_context(tag, seed)
                             });
-                            self.handle_game_event(event);
+
+                            // 状态切换瞬间触发 8-bit 提示音效
+                            if !was_biting
+                                && matches!(self.game.phase(), FishingPhase::Biting { .. })
+                            {
+                                sound::play_effect(SoundEffect::Bite, self.muted);
+                            } else if !was_escaped
+                                && matches!(self.game.phase(), FishingPhase::Escaped { .. })
+                            {
+                                sound::play_effect(SoundEffect::Escape, self.muted);
+                            }
+
+                            self.handle_game_event(event, tag);
 
                             self.frame = self.frame.wrapping_add(1);
                             self.render_and_present();
@@ -371,8 +439,9 @@ impl OverlayState {
                 match wparam.0 as i32 {
                     hotkey::HOTKEY_BOSS_HIDE => self.toggle_boss_hide(),
                     hotkey::HOTKEY_QUICK_REEL if self.is_effectively_visible() => {
+                        let tag = context::detect_context_tag(self.context_easter_egg);
                         let event = self.game.on_quick_reel();
-                        self.handle_game_event(event);
+                        self.handle_game_event(event, tag);
                         self.render_and_present();
                     }
                     _ => {}
@@ -399,10 +468,13 @@ impl OverlayState {
                     let _ = SetCapture(self.hwnd);
                 }
                 self.pointer_down = true;
+                let local_x = (lparam.0 & 0xFFFF) as i16 as i32;
+                self.last_click_local_x = local_x;
 
                 if self.game.captures_left_click() {
+                    let tag = context::detect_context_tag(self.context_easter_egg);
                     let event = self.game.on_pointer_down();
-                    self.handle_game_event(event);
+                    self.handle_game_event(event, tag);
                     self.render_and_present();
                 } else {
                     let mut pt = POINT::default();
@@ -426,7 +498,6 @@ impl OverlayState {
                     let dx = pt.x - self.drag_start_cursor_x;
                     if !self.dragging && dx.abs() >= DRAG_THRESHOLD_PX {
                         self.dragging = true;
-                        // 拖动窗口时关闭旧浮窗避免视觉错位
                         self.catch_popup = None;
                     }
                     if self.dragging {
@@ -465,12 +536,18 @@ impl OverlayState {
                     }
                     self.game.on_pointer_up();
 
-                    // 非拖动短按：若正在展示鱼获则提前收起并重新等鱼
-                    if msg == WM_LBUTTONUP && !was_dragging && self.catch_popup.is_some() {
-                        self.catch_popup = None;
-                        self.game.on_popup_dismissed();
-                        self.sync_render_timer();
-                        self.render_and_present();
+                    if msg == WM_LBUTTONUP && !was_dragging {
+                        if self.catch_popup.is_some() {
+                            self.catch_popup = None;
+                            self.game.on_popup_dismissed();
+                            self.sync_render_timer();
+                            self.render_and_present();
+                        } else if self.last_click_local_x <= (24 * self.scale) as i32
+                            && !self.game.captures_left_click()
+                        {
+                            // 点击渔夫身后的像素鱼篓热区 -> 按需拉起图鉴与设置窗
+                            spawn_encyclopedia_window();
+                        }
                     }
                 }
                 Some(LRESULT(0))
@@ -480,6 +557,8 @@ impl OverlayState {
                     self.hwnd,
                     self.is_effectively_visible(),
                     self.capture_excluded,
+                    self.muted,
+                    self.context_easter_egg,
                 );
                 Some(LRESULT(0))
             }
@@ -490,10 +569,12 @@ impl OverlayState {
                             self.hwnd,
                             self.is_effectively_visible(),
                             self.capture_excluded,
+                            self.muted,
+                            self.context_easter_egg,
                         );
                     }
                     WM_LBUTTONDBLCLK => {
-                        self.toggle_boss_hide();
+                        spawn_encyclopedia_window();
                     }
                     _ => {}
                 }
@@ -502,8 +583,11 @@ impl OverlayState {
             WM_COMMAND => {
                 let cmd_id = wparam.0 & 0xFFFF;
                 match cmd_id {
+                    tray::CMD_OPEN_ENCYCLOPEDIA => spawn_encyclopedia_window(),
                     tray::CMD_TOGGLE_VISIBLE => self.toggle_boss_hide(),
                     tray::CMD_TOGGLE_CAPTURE_HIDE => self.toggle_capture_excluded(),
+                    tray::CMD_TOGGLE_MUTE => self.toggle_mute(),
+                    tray::CMD_TOGGLE_EASTER_EGG => self.toggle_easter_egg(),
                     tray::CMD_REDOCK_TASKBAR => self.redock(false),
                     tray::CMD_EXIT => {
                         // SAFETY: 请求销毁主窗口并触发 WM_DESTROY 退出消息循环。
@@ -516,6 +600,7 @@ impl OverlayState {
                 Some(LRESULT(0))
             }
             WM_DESTROY => {
+                sound::stop_all();
                 self.catch_popup = None;
                 // SAFETY: 清理定时器、全局快捷键与托盘图标，并退出消息循环。
                 unsafe {
@@ -565,7 +650,11 @@ unsafe extern "system" fn wnd_proc(
 }
 
 /// 启动常驻透明分层小窗与 Win32 主消息循环
-pub fn run_overlay_loop(backend: BackendHandle) -> Result<()> {
+pub fn run_overlay_loop(
+    backend: BackendHandle,
+    muted: bool,
+    context_easter_egg: bool,
+) -> Result<()> {
     let class_name = w!("PayCastFishingOverlayClass");
 
     // SAFETY: 按 Win32 规范注册窗口类、创建分层置顶窗、绑定状态并运行主消息循环，
@@ -605,7 +694,13 @@ pub fn run_overlay_loop(backend: BackendHandle) -> Result<()> {
         )
         .context("创建常驻分层透明窗口失败")?;
 
-        let state = Box::new(OverlayState::new(hwnd, taskbar_created_msg, backend));
+        let state = Box::new(OverlayState::new(
+            hwnd,
+            taskbar_created_msg,
+            backend,
+            muted,
+            context_easter_egg,
+        ));
         let state_ptr = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
 

@@ -22,6 +22,39 @@ const KEY_API_KEY_ENC: &str = "llm_api_key_enc";
 const KEY_API_MODEL: &str = "llm_model";
 const KEY_GENERATION_MODE: &str = "llm_generation_mode";
 const KEY_DAILY_QUOTA: &str = "llm_daily_quota";
+const KEY_MUTED: &str = "audio_muted";
+const KEY_CONTEXT_EASTER_EGG: &str = "context_easter_egg";
+
+/// 应用级偏好设置（图鉴设置页读写）
+#[derive(Debug, Clone, Default)]
+pub struct AppSettings {
+    pub llm: LlmConfig,
+    pub muted: bool,
+    pub context_easter_egg: bool,
+}
+
+/// 图鉴列表中的单条历史鱼获记录
+#[derive(Debug, Clone)]
+pub struct CatchRecord {
+    pub id: i64,
+    pub name: String,
+    pub rarity: String,
+    pub weight_g: u32,
+    pub flavor_text: String,
+    pub context_tag: String,
+    pub ai_extra_note: Option<String>,
+}
+
+/// 摸鱼战绩汇总
+#[derive(Debug, Clone, Default)]
+pub struct SlackingSummary {
+    pub total_catches: i64,
+    pub today_catches: i64,
+    pub total_weight_g: i64,
+    pub heaviest_name: String,
+    pub heaviest_weight_g: i64,
+    pub total_slacking_seconds: i64,
+}
 
 /// LLM 客户端运行配置
 #[derive(Debug, Clone)]
@@ -366,7 +399,6 @@ impl PayCastDb {
     }
 
     /// 保存 LLM 配置（API Key 强制 DPAPI 加密后落盘）
-    #[cfg(test)]
     pub fn save_llm_config(&self, cfg: &LlmConfig) -> Result<()> {
         self.set_setting(KEY_API_ENDPOINT, cfg.api_endpoint.trim())?;
         let encrypted = crypto::encrypt_secret(cfg.api_key.trim())?;
@@ -375,6 +407,143 @@ impl PayCastDb {
         self.set_setting(KEY_GENERATION_MODE, cfg.mode.as_str())?;
         self.set_setting(KEY_DAILY_QUOTA, &cfg.daily_quota.to_string())?;
         Ok(())
+    }
+
+    /// 读取完整应用设置（含静音与职场彩蛋开关）
+    pub fn load_app_settings(&self) -> Result<AppSettings> {
+        let llm = self.load_effective_llm_config()?;
+        let muted = self
+            .get_setting(KEY_MUTED)?
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let context_easter_egg = self
+            .get_setting(KEY_CONTEXT_EASTER_EGG)?
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        Ok(AppSettings {
+            llm,
+            muted,
+            context_easter_egg,
+        })
+    }
+
+    /// 保存完整应用设置（API Key 经 DPAPI 加密）
+    pub fn save_app_settings(&self, settings: &AppSettings) -> Result<()> {
+        self.save_llm_config(&settings.llm)?;
+        self.set_setting(KEY_MUTED, if settings.muted { "1" } else { "0" })?;
+        self.set_setting(
+            KEY_CONTEXT_EASTER_EGG,
+            if settings.context_easter_egg {
+                "1"
+            } else {
+                "0"
+            },
+        )?;
+        Ok(())
+    }
+
+    /// 按稀有度与关键词筛选历史鱼获（按时间倒序）
+    pub fn list_catches(&self, rarity_filter: &str, keyword: &str) -> Result<Vec<CatchRecord>> {
+        let rarity = rarity_filter.trim().to_ascii_lowercase();
+        let kw = format!("%{}%", keyword.trim());
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, name, rarity, weight_g, flavor_text, context_tag, ai_extra_note
+                 FROM catches
+                 WHERE (?1 = '' OR ?1 = 'all' OR rarity = ?1)
+                   AND (?2 = '%%' OR name LIKE ?2 OR flavor_text LIKE ?2)
+                 ORDER BY id DESC
+                 LIMIT 200",
+            )
+            .context("查询图鉴列表失败")?;
+
+        let rows = stmt
+            .query_map(params![rarity, kw], |row| {
+                Ok(CatchRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    rarity: row.get(2)?,
+                    weight_g: row.get::<_, i64>(3)?.max(0) as u32,
+                    flavor_text: row.get(4)?,
+                    context_tag: row.get(5)?,
+                    ai_extra_note: row.get(6)?,
+                })
+            })
+            .context("解析图鉴行失败")?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// 缓存 AI 大厨菜谱/古董鉴定点评到 catches 表，避免重复消耗 Token
+    pub fn update_ai_extra_note(&self, catch_id: i64, note: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE catches SET ai_extra_note = ?1 WHERE id = ?2",
+                params![note.trim(), catch_id],
+            )
+            .context("缓存 AI 鉴定点评失败")?;
+        Ok(())
+    }
+
+    /// 汇总摸鱼战绩统计
+    pub fn load_slacking_summary(&self) -> Result<SlackingSummary> {
+        let (total_catches, total_weight_g): (i64, i64) = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(weight_g), 0) FROM catches",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .context("汇总 catches 总数失败")?;
+
+        let heaviest: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT name, weight_g FROM catches ORDER BY weight_g DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .context("查询最重鱼王失败")?;
+
+        let today = today_bucket(unix_timestamp_secs());
+        let today_catches: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(catch_count, 0) FROM daily_stats WHERE date = ?1",
+                params![today],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("查询今日战绩失败")?
+            .unwrap_or(0);
+
+        let total_slacking_seconds: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(slacking_seconds), 0) FROM daily_stats",
+                [],
+                |row| row.get(0),
+            )
+            .context("汇总摸鱼总时长失败")?;
+
+        let (heaviest_name, heaviest_weight_g) =
+            heaviest.unwrap_or_else(|| ("暂无记录".to_string(), 0));
+
+        Ok(SlackingSummary {
+            total_catches,
+            today_catches,
+            total_weight_g,
+            heaviest_name,
+            heaviest_weight_g,
+            total_slacking_seconds,
+        })
     }
 
     fn get_setting(&self, key: &str) -> Result<Option<String>> {
@@ -388,7 +557,6 @@ impl PayCastDb {
             .with_context(|| format!("读取配置项 {key} 失败"))
     }
 
-    #[cfg(test)]
     fn set_setting(&self, key: &str, value: &str) -> Result<()> {
         self.conn
             .execute(

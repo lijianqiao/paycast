@@ -1,0 +1,349 @@
+import { Button, CheckBox, LineEdit, ListView } from "std-widgets.slint";
+
+export struct CatchRow {
+    id: int,
+    name: string,
+    rarity-label: string,
+    rarity-color: color,
+    weight-text: string,
+    flavor-text: string,
+    context-tag: string,
+    ai-note: string,
+    has-ai-note: bool,
+}
+
+component TabChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    callback clicked();
+
+    height: 32px;
+    border-radius: 6px;
+    background: active ? #3b5dc9 : #23273a;
+    border-width: 1px;
+    border-color: active ? #73eff7 : #323750;
+
+    Text {
+        text: root.label;
+        color: active ? #ffffff : #b8c2d9;
+        font-size: 13px;
+        font-weight: active ? 700 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+component StatCard inherits Rectangle {
+    in property <string> title;
+    in property <string> value;
+    in property <color> accent: #73eff7;
+
+    height: 76px;
+    border-radius: 8px;
+    background: #1e2233;
+    border-width: 1px;
+    border-color: #2f354d;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 6px;
+        Text {
+            text: root.title;
+            color: #8f9bb8;
+            font-size: 12px;
+        }
+        Text {
+            text: root.value;
+            color: root.accent;
+            font-size: 20px;
+            font-weight: 700;
+        }
+    }
+}
+
+export component EncyclopediaWindow inherits Window {
+    title: "带薪甩竿 · 图鉴与设置";
+    preferred-width: 680px;
+    preferred-height: 540px;
+    min-width: 580px;
+    min-height: 460px;
+    background: #141724;
+
+    in-out property <int> active-tab: 0;
+    in-out property <string> rarity-filter: "all";
+    in-out property <string> search-keyword: "";
+    in property <[CatchRow]> catches: [];
+    in-out property <string> status-tip: "";
+
+    // 战绩统计
+    in property <string> stat-total-catches: "0 条";
+    in property <string> stat-today-catches: "0 条";
+    in property <string> stat-total-weight: "0 g";
+    in property <string> stat-heaviest: "暂无记录";
+    in property <string> stat-slacking-time: "0 分钟";
+
+    // 设置表单
+    in-out property <string> cfg-endpoint: "https://api.openai.com/v1";
+    in-out property <string> cfg-api-key: "";
+    in-out property <bool> cfg-has-saved-key: false;
+    in-out property <string> cfg-model: "gpt-4o-mini";
+    in-out property <bool> cfg-freehand-mode: false;
+    in-out property <string> cfg-daily-quota: "50";
+    in-out property <bool> cfg-muted: false;
+    in-out property <bool> cfg-context-easter-egg: false;
+
+    callback filter-changed(string, string);
+    callback request-appraisal(int);
+    callback refresh-all();
+    callback save-settings();
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+
+        // 顶部导航栏
+        HorizontalLayout {
+            spacing: 8px;
+            TabChip {
+                label: "海货图鉴";
+                active: root.active-tab == 0;
+                clicked => { root.active-tab = 0; root.refresh-all(); }
+            }
+            TabChip {
+                label: "摸鱼战绩";
+                active: root.active-tab == 1;
+                clicked => { root.active-tab = 1; root.refresh-all(); }
+            }
+            TabChip {
+                label: "设置";
+                active: root.active-tab == 2;
+                clicked => { root.active-tab = 2; }
+            }
+        }
+
+        // Tab 0: 海货图鉴
+        if root.active-tab == 0 : VerticalLayout {
+            spacing: 10px;
+            vertical-stretch: 1;
+
+            HorizontalLayout {
+                spacing: 6px;
+                TabChip {
+                    label: "全部";
+                    active: root.rarity-filter == "all";
+                    clicked => { root.rarity-filter = "all"; root.filter-changed("all", root.search-keyword); }
+                }
+                TabChip {
+                    label: "普通";
+                    active: root.rarity-filter == "common";
+                    clicked => { root.rarity-filter = "common"; root.filter-changed("common", root.search-keyword); }
+                }
+                TabChip {
+                    label: "稀有";
+                    active: root.rarity-filter == "rare";
+                    clicked => { root.rarity-filter = "rare"; root.filter-changed("rare", root.search-keyword); }
+                }
+                TabChip {
+                    label: "史诗";
+                    active: root.rarity-filter == "epic";
+                    clicked => { root.rarity-filter = "epic"; root.filter-changed("epic", root.search-keyword); }
+                }
+                TabChip {
+                    label: "传说";
+                    active: root.rarity-filter == "legendary";
+                    clicked => { root.rarity-filter = "legendary"; root.filter-changed("legendary", root.search-keyword); }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                LineEdit {
+                    placeholder-text: "搜索鱼获名称或荒诞文案...";
+                    text <=> root.search-keyword;
+                    edited(text) => { root.filter-changed(root.rarity-filter, text); }
+                }
+                Button {
+                    text: "刷新";
+                    clicked => { root.refresh-all(); }
+                }
+            }
+
+            if root.catches.length == 0 : Rectangle {
+                vertical-stretch: 1;
+                border-radius: 8px;
+                background: #1b1f2f;
+                Text {
+                    text: "鱼篓空空如也，先去任务栏甩两竿吧";
+                    color: #8f9bb8;
+                    font-size: 13px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            if root.catches.length > 0 : ListView {
+                vertical-stretch: 1;
+                for item in root.catches : Rectangle {
+                    background: #1d2132;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: item.rarity-color;
+
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 6px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: item.name;
+                                color: #f4f4f4;
+                                font-size: 14px;
+                                font-weight: 700;
+                                horizontal-stretch: 1;
+                            }
+                            Text {
+                                text: "【" + item.rarity-label + "】 " + item.weight-text;
+                                color: item.rarity-color;
+                                font-size: 12px;
+                                font-weight: 700;
+                            }
+                        }
+
+                        Text {
+                            text: item.flavor-text;
+                            color: #cfd6e6;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+
+                        if item.has-ai-note : Rectangle {
+                            background: #252b42;
+                            border-radius: 6px;
+                            VerticalLayout {
+                                padding: 8px;
+                                Text {
+                                    text: item.ai-note;
+                                    color: #ffcd75;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: "场景: " + item.context-tag;
+                                color: #7e8aa6;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            if !item.has-ai-note : Button {
+                                text: "AI 鉴定 / 菜谱";
+                                clicked => { root.request-appraisal(item.id); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Tab 1: 摸鱼战绩
+        if root.active-tab == 1 : VerticalLayout {
+            spacing: 12px;
+            vertical-stretch: 1;
+
+            HorizontalLayout {
+                spacing: 10px;
+                StatCard { title: "累计钓起海货"; value: root.stat-total-catches; accent: #73eff7; }
+                StatCard { title: "今日收获"; value: root.stat-today-catches; accent: #38b764; }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                StatCard { title: "渔获总重量"; value: root.stat-total-weight; accent: #41a6f6; }
+                StatCard { title: "累计带薪摸鱼"; value: root.stat-slacking-time; accent: #c076ff; }
+            }
+            StatCard {
+                title: "历史最重鱼王";
+                value: root.stat-heaviest;
+                accent: #ffcd75;
+            }
+            Rectangle { vertical-stretch: 1; }
+        }
+
+        // Tab 2: 设置
+        if root.active-tab == 2 : VerticalLayout {
+            spacing: 10px;
+            vertical-stretch: 1;
+
+            Text { text: "API Endpoint (OpenAI 兼容)"; color: #b8c2d9; font-size: 12px; }
+            LineEdit { text <=> root.cfg-endpoint; placeholder-text: "https://api.openai.com/v1"; }
+
+            Text {
+                text: root.cfg-has-saved-key
+                    ? "API Key（已由 Windows DPAPI 加密保存，留空则保留原密钥）"
+                    : "API Key（保存时经 Windows DPAPI 加密，绝不明文落盘）";
+                color: #b8c2d9;
+                font-size: 12px;
+            }
+            LineEdit {
+                text <=> root.cfg-api-key;
+                input-type: password;
+                placeholder-text: "sk-...";
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    horizontal-stretch: 2;
+                    spacing: 4px;
+                    Text { text: "模型名称"; color: #b8c2d9; font-size: 12px; }
+                    LineEdit { text <=> root.cfg-model; placeholder-text: "gpt-4o-mini"; }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    Text { text: "每日配额上限"; color: #b8c2d9; font-size: 12px; }
+                    LineEdit { text <=> root.cfg-daily-quota; placeholder-text: "50"; }
+                }
+            }
+
+            CheckBox {
+                text: "进阶模式：允许 LLM 纯手绘 16×16 矩阵（关闭则使用高颜值原型染色模式）";
+                checked <=> root.cfg-freehand-mode;
+            }
+            CheckBox {
+                text: "静音 8-bit 合成音效";
+                checked <=> root.cfg-muted;
+            }
+            CheckBox {
+                text: "开启本地脱敏职场彩蛋（仅识别进程类型与时段，绝不上传标题/URL）";
+                checked <=> root.cfg-context-easter-egg;
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                Button {
+                    text: "保存设置";
+                    primary: true;
+                    clicked => { root.save-settings(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            Rectangle { vertical-stretch: 1; }
+        }
+
+        // 底部状态提示条
+        if root.status-tip != "" : Text {
+            text: root.status-tip;
+            color: #73eff7;
+            font-size: 12px;
+        }
+    }
+}
